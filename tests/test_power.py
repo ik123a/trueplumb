@@ -16,11 +16,11 @@ import pytest
 
 from trueplumb.power import (
     MIN_DISCORDANT_FOR_NORMAL,
+    cases_for_precision,
     corpus_targets,
     mcnemar_power,
     mcnemar_power_exact,
     required_n,
-    cases_for_precision,
 )
 from trueplumb.stats import StatsError, _binom_two_sided_p
 
@@ -31,17 +31,14 @@ def brute_force_power(n: int, psi: float, theta: float, alpha: float = 0.05) -> 
     Deliberately the slow, obvious way: explicit `comb()`, no pmf recurrence. It is the
     independent opinion that makes the fast version trustworthy.
     """
-    p_b = psi * theta
-    p_c = psi * (1.0 - theta)
     total = 0.0
-    for b in range(n + 1):
-        w_b = comb(n, b) * (p_b**b) * ((1.0 - p_b) ** (n - b))
-        if w_b == 0.0:
-            continue
-        for c in range(n + 1):
-            w_c = comb(n, c) * (p_c**c) * ((1.0 - p_c) ** (n - c))
-            if _binom_two_sided_p(b, c) < alpha:
-                total += w_b * w_c
+    p_a = psi * theta
+    p_b = psi * (1.0 - theta)
+    for a in range(n + 1):
+        for b in range(n - a + 1):
+            probability = comb(n, a) * comb(n - a, b) * p_a**a * p_b**b * (1.0 - psi) ** (n - a - b)
+            if _binom_two_sided_p(a, b) < alpha:
+                total += probability
     return total
 
 
@@ -61,10 +58,10 @@ class TestExactPowerIsActuallyExact:
         exact = mcnemar_power_exact(n, psi, theta).power
         assert exact == pytest.approx(brute_force_power(n, psi, theta), abs=1e-9)
 
-    def test_no_effect_gives_alpha(self) -> None:
-        # theta=0.5 means the controls are balanced among the cases where they differ, so
-        # there is nothing to detect and the test rejects only at chance.
-        assert mcnemar_power_exact(40, 0.5, 0.5).power == pytest.approx(0.05, abs=1e-9)
+    def test_no_effect_rejects_less_often_than_nominal_alpha(self) -> None:
+        observed = mcnemar_power_exact(40, 0.5, 0.5).power
+        assert observed == pytest.approx(brute_force_power(40, 0.5, 0.5), abs=1e-9)
+        assert 0.0 < observed < 0.05
 
     def test_power_is_in_probability_range(self) -> None:
         for n in (5, 10, 25):
@@ -74,14 +71,26 @@ class TestExactPowerIsActuallyExact:
                     assert 0.0 <= power <= 1.0
 
     def test_power_grows_with_n(self) -> None:
-        # Monotone in n for a fixed real effect. A drop here would mean the summation is
-        # wrong, since more data cannot reduce power.
+        # This particular sequence grows; exact tests can have local reversals.
         powers = [mcnemar_power_exact(n, 0.5, 0.8).power for n in (10, 15, 20, 30, 40)]
         assert powers == sorted(powers)
 
-    def test_perfect_discordance_gives_certainty(self) -> None:
-        # psi=1: the controls disagree on every case, so a real effect is certain to show.
-        assert mcnemar_power_exact(10, 1.0, 0.9).power > 0.95
+    def test_perfect_discordance_still_has_binomial_uncertainty(self) -> None:
+        # With ten discordant pairs, the exact cutoff requires at least nine of
+        # the same outcome. Wins under the alternative are still random.
+        observed = mcnemar_power_exact(10, 1.0, 0.9).power
+        independent = 0.9**10 + 10 * 0.9**9 * 0.1 + 0.1**10 + 10 * 0.1**9 * 0.9
+        assert observed == pytest.approx(independent, abs=1e-12)
+        assert mcnemar_power_exact(10, 1.0, 1.0).power == 1.0
+
+    def test_remains_numeric_for_large_discordant_counts(self) -> None:
+        assert mcnemar_power_exact(1100, 1.0, 0.7).power == pytest.approx(1.0)
+        assert _binom_two_sided_p(550, 550) == 1.0
+
+    def test_power_is_invariant_to_which_control_wins(self) -> None:
+        forward = mcnemar_power_exact(30, 0.55, 0.8).power
+        reverse = mcnemar_power_exact(30, 0.55, 0.2).power
+        assert forward == pytest.approx(reverse)
 
     def test_refuses_an_impractically_large_n(self) -> None:
         # Refusing beats silently truncating a partial sum and printing it as a power figure.
@@ -90,15 +99,13 @@ class TestExactPowerIsActuallyExact:
 
 
 class TestTheApproximationIsLabelledLoudly:
-    """The normal approximation overstates power. The code must say so, not the docs."""
+    """Mark small-sample approximations without assuming their error direction."""
 
-    def test_it_overstates_at_small_n(self) -> None:
-        # Measured, not asserted from a paper: at n=20 the approximation claims 0.80 power
-        # where the exact answer is 0.35. Anyone sizing a corpus on that number would be
-        # promised evidence that does not exist.
-        approximation = mcnemar_power(20, 0.5, 0.8)
-        exact = mcnemar_power_exact(20, 0.5, 0.8)
-        assert approximation.power - exact.power > 0.4
+    def test_normal_is_an_approximation_and_stays_finite(self) -> None:
+        left = mcnemar_power(20, 0.5, 0.2).power
+        right = mcnemar_power(20, 0.5, 0.8).power
+        assert left == pytest.approx(right)
+        assert 0.0 <= mcnemar_power(20, 1.0, 1.0).power <= 1.0
 
     def test_it_is_flagged_unreliable_below_the_threshold(self) -> None:
         assert not mcnemar_power(20, 0.5, 0.8).reliable
@@ -114,7 +121,7 @@ class TestTheApproximationIsLabelledLoudly:
         assert not mcnemar_power(120, 0.2, 0.8).reliable, "24 discordant pairs"
         assert MIN_DISCORDANT_FOR_NORMAL == 40
 
-    def test_render_says_when_a_figure_is_optimistic(self) -> None:
+    def test_render_says_when_an_approximation_is_unreliable(self) -> None:
         text = mcnemar_power(15, 0.5, 0.8).render()
         assert "unreliable" in text
         assert str(MIN_DISCORDANT_FOR_NORMAL) in text
@@ -134,7 +141,7 @@ class TestRequiredN:
     def test_answers_the_question_the_docs_kept_avoiding(self) -> None:
         # 80% power to detect a control that wins 80% of the cases where the two differ.
         n = required_n(0.5, 0.8)
-        assert 35 <= n <= 60, f"expected roughly 43, got {n}"
+        assert 35 <= n <= 60, f"expected roughly 46, got {n}"
 
     def test_the_answer_actually_reaches_the_target(self) -> None:
         n = required_n(0.5, 0.8, target_power=0.80)
