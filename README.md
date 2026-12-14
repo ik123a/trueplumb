@@ -9,6 +9,8 @@ versioned, adversarially-constructed attack corpus through each control and repo
 **what actually gets caught** — with confidence intervals, a false-positive rate, and a
 minimal counterexample for every failure.
 
+> **Get the standalone skill:** [TruePlumb AI Agent Safety Verifier on Gumroad — $15](https://ishaanova13.gumroad.com/l/trueplumb-safety-verifier) · [All-3 bundle — $34](https://ishaanova13.gumroad.com/l/agent-skills-bundle-all-3)
+
 ---
 
 ## Why this exists
