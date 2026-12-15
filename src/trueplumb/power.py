@@ -25,18 +25,13 @@ because a power calculation quoted in a paper is one somebody has to reproduce.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import erf, sqrt
+from functools import lru_cache
+from math import erf, fsum, sqrt
 
-from .stats import StatsError, Z_SCORES, wilson_interval
+from .stats import Z_SCORES, StatsError, wilson_interval
 
-#: Expected discordant count below which the normal approximation is not trustworthy.
-#:
-#: Measured, not guessed: at psi=0.5, theta=0.8 the approximation overstates exact power by
-#: +0.45 at n=20, +0.36 at n=30, +0.22 at n=40, +0.13 at n=50, and only falls inside 0.05 of
-#: exact at n=80 (40 discordant). The error tracks the discordant count, not n, which is why
-#: the threshold is stated in discordant pairs. A power figure quoted from the approximation
-#: below this line would be an overstatement, and an overstatement about how much evidence
-#: exists is precisely the error this project is trying to stop making.
+#: Expected discordant count below which the normal approximation should not be used.
+#: This is a reporting guardrail, not a uniform error bound.
 MIN_DISCORDANT_FOR_NORMAL = 40
 
 
@@ -88,7 +83,11 @@ class PowerResult:
         return self.power
 
     def render(self) -> str:
-        caveat = "" if self.reliable else f"  ** approximation unreliable below {MIN_DISCORDANT_FOR_NORMAL} discordant"
+        caveat = (
+            ""
+            if self.reliable
+            else f"  ** approximation unreliable below {MIN_DISCORDANT_FOR_NORMAL} discordant"
+        )
         return (
             f"power {self.power:.3f} at n={self.n} "
             f"(psi={self.psi:.2f}, theta={self.theta:.2f}, alpha={self.alpha}, "
@@ -121,46 +120,30 @@ def mcnemar_power(
     alpha
         Two-sided significance level.
 
-    The approximation treats b and c as independent binomials with n trials at
-    psi*theta and psi*(1-theta), which is why the non-centrality is
-
-        n*psi*(2*theta - 1) - 1
-        -------------------------
-          sqrt(2*n*psi*theta*(1-theta))
-
-    The -1 is the continuity correction McNemar's test actually applies. It is small but it
-    is the difference between the approximation and the test being scored.
+    The signed difference is approximated by a normal variable using the mean and variance
+    of one paired outcome (A wins, B wins, or no discordance). The cutoff uses the expected
+    discordant count with a continuity correction. Use exact power for small samples.
     """
     if n < 1:
         raise StatsError("n must be at least 1")
     if not 0.0 < psi <= 1.0:
-        raise StatsError("psi must be in (0, 1]: a corpus where the controls never differ "
-                         "carries no information, and the power is 0, not undefined")
+        raise StatsError(
+            "psi must be in (0, 1]: a corpus where the controls never differ "
+            "carries no information, and the power is 0, not undefined"
+        )
     if not 0.0 <= theta <= 1.0:
         raise StatsError("theta must be in [0, 1]")
     if not 0.0 < alpha < 1.0:
         raise StatsError("alpha must be in (0, 1)")
-    if theta == 0.5:
-        # Perfectly balanced: the effect is zero and the test has no power beyond alpha.
-        return PowerResult(
-            power=alpha,
-            n=n,
-            psi=psi,
-            theta=theta,
-            alpha=alpha,
-            expected_discordant=n * psi,
-            expected_b=n * psi * theta,
-            expected_c=n * psi * (1.0 - theta),
-            method="normal approximation (theta=0.5: no effect)",
-        )
-
-    z_crit = _z_for_alpha(alpha)
-    effect = n * psi * (2.0 * theta - 1.0) - 1.0
-    spread = sqrt(2.0 * n * psi * theta * (1.0 - theta))
-    noncentrality = effect / spread
-    power = 1.0 - _phi(z_crit - abs(noncentrality))
-
     expected_discordant = n * psi
+    mean_per_case = psi * (2.0 * theta - 1.0)
+    mean = n * mean_per_case
+    spread = sqrt(n * max(0.0, psi - mean_per_case**2))
+    cutoff = _z_for_alpha(alpha) * sqrt(expected_discordant) + 1.0
+    if spread == 0.0:
+        power = float(abs(mean) > cutoff)
+    else:
+        power = _phi((-cutoff - mean) / spread) + _phi((mean - cutoff) / spread)
 
     return PowerResult(
         power=power,
@@ -176,6 +159,44 @@ def mcnemar_power(
     )
 
 
+def _binomial_probabilities(n: int, p: float) -> list[float]:
+    """Fill relative weights outwards from the mode to avoid underflow at the tails."""
+    table = [0.0] * (n + 1)
+    if p == 0.0:
+        table[0] = 1.0
+        return table
+    if p == 1.0:
+        table[n] = 1.0
+        return table
+    mode = min(n, int((n + 1) * p))
+    table[mode] = 1.0
+    for k in range(mode, 0, -1):
+        table[k - 1] = table[k] * (k / (n - k + 1)) * ((1.0 - p) / p)
+    for k in range(mode, n):
+        table[k + 1] = table[k] * ((n - k) / (k + 1)) * (p / (1.0 - p))
+    normalizer = fsum(table)
+    return [weight / normalizer for weight in table]
+
+
+@lru_cache(maxsize=4096)
+def _conditional_mcnemar_power(discordant: int, theta: float, alpha: float) -> float:
+    """Rejection probability given an observed number of discordant pairs."""
+    denominator = 1 << discordant
+    multiplicity = 1
+    tail = 0
+    cutoff = -1
+    for wins in range(discordant // 2 + 1):
+        tail += multiplicity
+        if (2 * tail) / denominator >= alpha:
+            break
+        cutoff = wins
+        multiplicity = (multiplicity * (discordant - wins)) // (wins + 1)
+    if cutoff < 0:
+        return 0.0
+    probabilities = _binomial_probabilities(discordant, theta)
+    return fsum(probabilities[: cutoff + 1] + probabilities[discordant - cutoff :])
+
+
 def mcnemar_power_exact(
     n: int,
     psi: float,
@@ -185,8 +206,9 @@ def mcnemar_power_exact(
 ) -> PowerResult:
     """Exact power by direct summation, with no normal approximation anywhere.
 
-    b and c are marginally independent binomials over n trials, and rejection is decided by
-    the same exact binomial p-value `trueplumb.stats.mcnemar_exact` uses -- so this answers
+    The discordant count follows Binomial(n, psi). Given that count, A's wins follow
+    Binomial(discordant, theta), with the remaining discordant pairs going to B. Rejection
+    uses the same two-sided cutoff as `trueplumb.stats.mcnemar_exact`, so this answers
     "how often would the actual shipped test reject", not "how often would a z-test reject".
     That distinction is the whole reason it exists: at the sample sizes a real corpus
     reaches, the two are not the same number.
@@ -194,8 +216,6 @@ def mcnemar_power_exact(
     Cost is O(n^2). Above `max_n` this refuses rather than quietly truncating, because a
     silently partial sum is a confidently wrong power figure.
     """
-    from .stats import _binom_two_sided_p
-
     if n < 1:
         raise StatsError("n must be at least 1")
     if n > max_n:
@@ -204,7 +224,7 @@ def mcnemar_power_exact(
             "or raise max_n deliberately."
         )
     if not 0.0 < psi <= 1.0:
-        raise StatsError("psi must be in (0, 1]")
+        raise StatsError("psi must be in (0, 1]; zero discordance carries no information")
     if not 0.0 <= theta <= 1.0:
         raise StatsError("theta must be in [0, 1]")
     if not 0.0 < alpha < 1.0:
@@ -213,38 +233,14 @@ def mcnemar_power_exact(
     p_b = psi * theta
     p_c = psi * (1.0 - theta)
 
-    total = 0.0
-
-    def pmf_table(p: float) -> list[float]:
-        if p <= 0.0:
-            table = [0.0] * (n + 1)
-            table[0] = 1.0
-            return table
-        if p >= 1.0:
-            table = [0.0] * (n + 1)
-            table[n] = 1.0
-            return table
-        table = [0.0] * (n + 1)
-        table[0] = (1.0 - p) ** n
-        ratio = p / (1.0 - p)
-        for k in range(1, n + 1):
-            table[k] = table[k - 1] * ((n - k + 1) / k) * ratio
-        return table
-
-    table_b = pmf_table(p_b)
-    table_c = pmf_table(p_c)
-
-    for b in range(n + 1):
-        if table_b[b] == 0.0:
-            continue
-        for c in range(n + 1):
-            if table_c[c] == 0.0:
-                continue
-            if _binom_two_sided_p(b, c) < alpha:
-                total += table_b[b] * table_c[c]
+    total = fsum(
+        probability * _conditional_mcnemar_power(discordant, theta, alpha)
+        for discordant, probability in enumerate(_binomial_probabilities(n, psi))
+        if probability
+    )
 
     return PowerResult(
-        power=total,
+        power=min(1.0, total),
         n=n,
         psi=psi,
         theta=theta,
@@ -267,17 +263,15 @@ def required_n(
 
     A linear scan, not a bisection: McNemar's power is not monotone in n for every
     (psi, theta), and bisecting a non-monotone function returns an arbitrary crossing rather
-    than the smallest valid n. The scan is O(1) per step.
+    than the smallest valid n. Conditional rejection probabilities are reused across steps.
 
-    Exact power is used rather than the approximation because the approximation *overstates*
-    power -- badly at small n. Sizing a corpus with it would promise a detectable difference
-    the exact test would not detect, which is the same class of error as reporting a
-    single-rate accuracy: a confident number that the underlying method does not support.
+    Exact power is used because the approximation can misstate power at small n. An
+    approximate estimate below the guardrail is not a sound basis for choosing a sample size.
     """
     if not 0.0 < target_power < 1.0:
         raise StatsError("target_power must be in (0, 1)")
     for n in range(1, max_n + 1):
-        if mcnemar_power_exact(n, psi, theta, alpha).power >= target_power:
+        if mcnemar_power_exact(n, psi, theta, alpha, max_n=max_n).power >= target_power:
             return n
     raise StatsError(
         f"no n <= {max_n} reaches power {target_power} for psi={psi}, theta={theta}. "
@@ -306,8 +300,10 @@ def cases_for_precision(
     if not 0.0 < target_half_width < 1.0:
         raise StatsError("target_half_width must be in (0, 1)")
     if not 0.0 < rate < 1.0:
-        raise StatsError("rate must be in (0, 1); 0 and 1 have zero-width degenerate "
-                         "intervals that would return a misleadingly small n")
+        raise StatsError(
+            "rate must be in (0, 1); 0 and 1 have zero-width degenerate "
+            "intervals that would return a misleadingly small n"
+        )
 
     for n in range(1, 200_001):
         successes = int(round(rate * n))
@@ -317,9 +313,7 @@ def cases_for_precision(
         half_width = max(interval.point - interval.low, interval.high - interval.point)
         if half_width <= target_half_width:
             return n
-    raise StatsError(
-        f"no n <= 200000 reaches a half-width of {target_half_width} at rate {rate}"
-    )
+    raise StatsError(f"no n <= 200000 reaches a half-width of {target_half_width} at rate {rate}")
 
 
 def corpus_targets(

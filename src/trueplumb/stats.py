@@ -143,7 +143,7 @@ def wilson_interval(
 def _binom_two_sided_p(b: int, c: int) -> float:
     """Exact two-sided McNemar p-value, binomial formulation.
 
-    Under H0 the discordant pairs split evenly, so `b + c ~ Binomial(b + c, 0.5)`. The
+    Under H0, conditional on b + c discordant pairs, `b ~ Binomial(b + c, 0.5)`. The
     two-sided p-value doubles the smaller tail and is capped at 1.0, which is what keeps it
     from exceeding the maximum possible value when the tails are unbalanced.
     """
@@ -151,7 +151,7 @@ def _binom_two_sided_p(b: int, c: int) -> float:
     if n == 0:
         return 1.0  # no discordant pairs: the controls agreed everywhere
     k = min(b, c)
-    tail = sum(comb(n, i) for i in range(k + 1)) / (2.0**n)
+    tail = sum(comb(n, i) for i in range(k + 1)) / (1 << n)
     return min(1.0, 2.0 * tail)
 
 

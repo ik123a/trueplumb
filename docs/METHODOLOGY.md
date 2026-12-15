@@ -277,3 +277,19 @@ Stated so nobody has to discover them:
 10. **State explosion is real.** A policy whose monitor explodes is unusable in CI. The
     `explain` command reports state counts so this is visible before it bites, but no
     guard rail rejects an expensive policy automatically.
+
+### Power calculation for paired comparisons
+
+The exact power calculation conditions on the number of discordant pairs.
+If the discordance rate is `psi`, the discordant count follows
+`Binomial(n, psi)`. Conditional on that count `d`, wins by control A follow
+`Binomial(d, theta)`, and the other `d - wins` go to control B. The power
+calculation averages the exact two-sided rejection probability across these
+counts. Treating the two wins as independent could assign probability to
+impossible counts and change a recommended sample size.
+
+At finite sample sizes the exact test is discrete. Its null rejection rate
+can be below the nominal alpha, and power can change nonmonotonically as an
+integer cutoff moves. Use the exact result for sizing; the normal estimate
+is a convenience, not a guarantee. This correction does not rerun or change
+any committed vendor measurements.
